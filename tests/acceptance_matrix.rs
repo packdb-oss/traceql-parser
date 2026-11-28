@@ -11,7 +11,7 @@
 //! contract reviewers can read end to end.
 //!
 //! Categories:
-//! - [`Outcome::Accept`]: in the supported subset; parses to a `Spanset`. This
+//! - [`Outcome::Accept`]: in the supported subset; parses to a `Query`. This
 //!   includes any `=~`/`!~` regex pattern, which the parser stores verbatim
 //!   without compiling — RE2 validation is the caller's concern.
 //! - [`Outcome::Unsupported`]: valid TraceQL outside the subset, rejected with
@@ -120,12 +120,33 @@ const MATRIX: &[(&str, Outcome)] = &[
     (r#"{ span.name =~ "foo(?=bar)" }"#, Outcome::Accept), // lookahead, deferred
     (r#"{ span.name !~ "(?<=foo)bar" }"#, Outcome::Accept), // lookbehind, deferred
     (r"{ span.name =~ `(foo)\1` }", Outcome::Accept), // backreference, deferred
-    // --- Unsupported: deferred TraceQL constructs -------------------------
+    // --- Nested-set intrinsics, constants and nil -------------------------
+    ("{ nestedSetParent < 0 }", Outcome::Accept),
+    (
+        "{ nestedSetLeft > 1 && nestedSetRight < 9 }",
+        Outcome::Accept,
+    ),
+    ("{ true }", Outcome::Accept),
+    ("{nestedSetParent<0 && true}", Outcome::Accept),
+    ("{ resource.service.name != nil }", Outcome::Accept),
+    ("{ span.a > nil }", Outcome::Validation),
+    // --- Spanset expressions, projection and metrics ---------------------
+    (r#"{ span.a = "1" } || { span.b = "2" }"#, Outcome::Accept),
+    ("{ span.a = 1 } &>> { span.b = 2 }", Outcome::Accept),
+    ("({ span.a = 1 })", Outcome::Accept),
+    ("{ status = error } | select(name)", Outcome::Accept),
+    ("{} | rate() by (resource.service.name)", Outcome::Accept),
+    ("{} | compare({ status = error }, 10)", Outcome::Accept),
+    ("{} | compare({ status = error }, 0)", Outcome::Validation),
     (
         r#"{ span.a = "1" } >> { span.b = "2" }"#,
         Outcome::Unsupported,
     ),
-    (r#"{ span.a = "1" } | rate()"#, Outcome::Unsupported),
+    (r#"{ span.a = "1" } | rate()"#, Outcome::Accept),
+    (
+        r#"{ span.a = "1" } | count_over_time()"#,
+        Outcome::Unsupported,
+    ),
     (
         r#"{ span.a = "1" } with (most_recent=true)"#,
         Outcome::Unsupported,

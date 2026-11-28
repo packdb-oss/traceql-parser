@@ -2,22 +2,24 @@
 //
 // Licensed under the Apache License, Version 2.0
 
-//! TraceQL parser implementation.
+//! TraceQL field-expression parser: the contents of one `{ ... }` block.
 //!
 //! Recursive-descent / precedence-climbing parser for the Tempo-compatible
-//! search subset (see COMPATIBILITY.md):
+//! subset (see COMPATIBILITY.md). Query-level structure — spanset
+//! expressions, pipeline stages and the [`crate::parse`] entry point — lives
+//! in `query.rs`. This module covers:
 //!
 //! - Empty spanset selector `{}` and single `{ <field-expr> }` blocks
 //! - Scoped attributes (`resource.<name>`, `span.<name>`) and intrinsics
 //!   (`span:name`, `trace:id`, `span:duration`, `trace:duration`, `span:status`,
 //!   `span:kind`), plus the bare aliases Grafana's Search builder emits
-//!   (`name`, `duration`, `status`, `kind`)
+//!   (`name`, `duration`, `status`, `kind`) and the nested-set intrinsics
 //! - Comparisons `= != =~ !~ > >= < <=`
-//! - Boolean combinations `&&`, `||`, parentheses
-//! - String, number, duration, boolean, and status/kind enum literals
+//! - Boolean combinations `&&`, `||`, parentheses, and `true`/`false`
+//! - String, number, duration, boolean, `nil` and status/kind enum literals
 //!
-//! Out-of-subset TraceQL (structural operators, metrics pipes, hints,
-//! event/link scope, spanset-combining across `{...}` blocks) is rejected with
+//! Out-of-subset TraceQL (event/link scope, unknown intrinsics, and the
+//! query-level constructs [`classify_trailing`] recognises) is rejected with
 //! [`ParseError::Unsupported`] so callers never silently mis-parse it.
 
 use std::cell::Cell;
@@ -44,12 +46,12 @@ thread_local! {
 
 /// Holds `levels` units of the per-thread nesting budget until dropped, so
 /// every early return releases what its frame reserved.
-struct NestingGuard {
+pub(crate) struct NestingGuard {
     levels: usize,
 }
 
 impl NestingGuard {
-    fn enter() -> Result<Self, ParseError> {
+    pub(crate) fn enter() -> Result<Self, ParseError> {
         let mut guard = Self { levels: 0 };
         guard.descend()?;
         Ok(guard)
@@ -57,7 +59,7 @@ impl NestingGuard {
 
     /// Reserve one more level for this frame: one recursive step, or one more
     /// operator folded into a left-deep chain held by this frame.
-    fn descend(&mut self) -> Result<(), ParseError> {
+    pub(crate) fn descend(&mut self) -> Result<(), ParseError> {
         let depth = NESTING_DEPTH.with(Cell::get);
         if depth >= MAX_NESTING_DEPTH {
             return Err(ParseError::Syntax(format!(
@@ -77,35 +79,15 @@ impl Drop for NestingGuard {
     }
 }
 
-/// Parse a TraceQL query string into a syntax-level [`Spanset`].
-///
-/// # Errors
-///
-/// Returns [`ParseError::Syntax`] for malformed input,
-/// [`ParseError::Unsupported`] for valid TraceQL outside the supported subset,
-/// and [`ParseError::Validation`] for a comparison whose value type does not
-/// match its operator.
-pub fn parse(input: &str) -> Result<Spanset, ParseError> {
-    let trimmed = input.trim();
+/// Parse one `{ ... }` block at the start of `input`, returning the spanset and
+/// the text after its closing brace.
+pub(crate) fn parse_spanset_block(input: &str) -> Result<(Spanset, &str), ParseError> {
+    let (body, after) = extract_spanset(input)?;
+    Ok((parse_spanset_body(body)?, after))
+}
 
-    if trimmed.is_empty() {
-        return Err(ParseError::Syntax("empty query".to_string()));
-    }
-
-    if !trimmed.starts_with('{') {
-        return Err(ParseError::Syntax(format!(
-            "expected '{{' to start a spanset selector, got: '{}'",
-            preview(trimmed)
-        )));
-    }
-
-    let (body, after) = extract_spanset(trimmed)?;
-
-    let after = after.trim();
-    if !after.is_empty() {
-        return Err(classify_trailing(after));
-    }
-
+/// Parse the text between a spanset's braces.
+fn parse_spanset_body(body: &str) -> Result<Spanset, ParseError> {
     let inner = body.trim();
     if inner.is_empty() {
         return Ok(Spanset { filter: None });
@@ -156,7 +138,7 @@ fn extract_spanset(input: &str) -> Result<(&str, &str), ParseError> {
 /// Classify text that appears where the parser expected the end of input (or a
 /// `&&`/`||` operand). Known TraceQL-but-unsupported constructs map to
 /// [`ParseError::Unsupported`]; anything else is a [`ParseError::Syntax`] error.
-fn classify_trailing(rest: &str) -> ParseError {
+pub(crate) fn classify_trailing(rest: &str) -> ParseError {
     if rest.starts_with("&&") || rest.starts_with("||") {
         return ParseError::Unsupported(
             "spanset-combining across '{...}' blocks is not supported".to_string(),
@@ -182,7 +164,11 @@ fn classify_trailing(rest: &str) -> ParseError {
         }
     }
     if rest.starts_with('|') {
-        return ParseError::Unsupported("TraceQL metrics ('| ...') are not supported".to_string());
+        // A pipeline is only valid after the whole spanset expression; here it
+        // sits inside a block or a group.
+        return ParseError::Unsupported(
+            "a pipeline ('| ...') is supported only after the whole spanset expression".to_string(),
+        );
     }
     if let Some(after) = rest.strip_prefix("with")
         && !after.starts_with(|c: char| c.is_alphanumeric() || c == '_')
@@ -192,6 +178,16 @@ fn classify_trailing(rest: &str) -> ParseError {
         );
     }
     ParseError::Syntax(format!("unexpected trailing input: '{}'", preview(rest)))
+}
+
+/// The identifier that names a pipeline stage: the leading run of identifier
+/// characters after optional whitespace, e.g. `select` in ` select(name)`.
+pub(crate) fn pipeline_stage_name(stage: &str) -> &str {
+    let stage = stage.trim_start();
+    let end = stage
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(stage.len());
+    stage.get(..end).unwrap_or("")
 }
 
 // ===========================================================================
@@ -265,8 +261,31 @@ fn parse_primary(input: &str) -> Result<(FieldExpr, &str), ParseError> {
         return Ok((expr, after_close));
     }
 
+    if let Some((value, rest)) = parse_bool_constant(input) {
+        return Ok((FieldExpr::Bool(value), rest));
+    }
+
     let (comparison, rest) = parse_comparison(input)?;
     Ok((FieldExpr::Comparison(comparison), rest))
+}
+
+/// Read a standalone `true`/`false` at the start of `input`. The keyword must
+/// end at a non-identifier character, so a longer identifier that merely
+/// starts with it is left to the comparison parser.
+fn parse_bool_constant(input: &str) -> Option<(bool, &str)> {
+    for (keyword, value) in [("true", true), ("false", false)] {
+        if let Some(rest) = input.strip_prefix(keyword)
+            && !rest.starts_with(is_field_char)
+        {
+            return Some((value, rest));
+        }
+    }
+    None
+}
+
+/// Characters that may appear in a field token.
+fn is_field_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == ':'
 }
 
 // ===========================================================================
@@ -285,12 +304,12 @@ fn parse_comparison(input: &str) -> Result<(Comparison, &str), ParseError> {
 }
 
 /// Parse the left-hand field: a scoped attribute or an intrinsic.
-fn parse_field(input: &str) -> Result<(Field, &str), ParseError> {
+pub(crate) fn parse_field(input: &str) -> Result<(Field, &str), ParseError> {
     let trimmed = input.trim();
     // A field token is the run of identifier/scope characters. Operators and
     // whitespace terminate it.
     let end = trimmed
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == ':'))
+        .find(|c: char| !is_field_char(c))
         .unwrap_or(trimmed.len());
     let token = trimmed.get(..end).unwrap_or("");
     let rest = trimmed.get(end..).unwrap_or("");
@@ -343,6 +362,11 @@ fn classify_field(token: &str) -> Result<Field, ParseError> {
         "duration" => return Ok(Field::Intrinsic(Intrinsic::SpanDuration)),
         "status" => return Ok(Field::Intrinsic(Intrinsic::SpanStatus)),
         "kind" => return Ok(Field::Intrinsic(Intrinsic::SpanKind)),
+        // Nested-set numbers have no scoped spelling; Grafana's Traces
+        // Drilldown emits them bare.
+        "nestedSetParent" => return Ok(Field::Intrinsic(Intrinsic::NestedSetParent)),
+        "nestedSetLeft" => return Ok(Field::Intrinsic(Intrinsic::NestedSetLeft)),
+        "nestedSetRight" => return Ok(Field::Intrinsic(Intrinsic::NestedSetRight)),
         _ => {}
     }
 
@@ -444,6 +468,13 @@ fn validate_comparison(op: ComparisonOp, value: &Value) -> Result<(), ParseError
             "status/kind enum values support only '=' and '!='".to_string(),
         ));
     }
+    // Ordering and regex operators already reject `nil` above; this keeps the
+    // rule explicit if those checks ever change.
+    if matches!(value, Value::Nil) && !matches!(op, ComparisonOp::Eq | ComparisonOp::Ne) {
+        return Err(ParseError::Validation(
+            "'nil' supports only '=' and '!='".to_string(),
+        ));
+    }
     Ok(())
 }
 
@@ -462,6 +493,15 @@ fn parse_value<'a>(input: &'a str, field: &Field) -> Result<(Value, &'a str), Pa
     // quoted spellings. Resolve both forms against the enum and
     // reject unknown keywords with a typed Validation error rather than treating
     // them as free-text strings.
+    // `nil` is an unquoted keyword for every field, enum intrinsics included;
+    // a quoted "nil" stays a string (or an unknown enum keyword).
+    if first != '"' && first != '`' {
+        let (token, rest) = read_bareword(input);
+        if token == "nil" {
+            return Ok((Value::Nil, rest));
+        }
+    }
+
     if let Field::Intrinsic(intrinsic @ (Intrinsic::SpanStatus | Intrinsic::SpanKind)) = field {
         let (text, rest) = read_value_token(input, first)?;
         return resolve_enum_value(*intrinsic, &text, rest);
@@ -659,7 +699,7 @@ fn try_parse_duration(token: &str) -> Option<Duration> {
 // ===========================================================================
 
 /// Truncate a snippet for inclusion in error messages.
-fn preview(s: &str) -> String {
+pub(crate) fn preview(s: &str) -> String {
     const MAX: usize = 40;
     s.chars().take(MAX).collect()
 }
@@ -708,6 +748,19 @@ impl QuoteScanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parse;
+
+    /// Parse a plain selector and return its spanset. A plain selector is a
+    /// search query over a single block with no projection.
+    fn selector(query: &str) -> Spanset {
+        match parse(query) {
+            Ok(Query::Search(SearchQuery {
+                expr: SpansetExpr::Spanset(spanset),
+                select: None,
+            })) => spanset,
+            other => panic!("{query}: expected a plain selector, got {other:?}"),
+        }
+    }
 
     fn comparison(spanset: &Spanset) -> &Comparison {
         match spanset.filter.as_ref() {
@@ -722,13 +775,13 @@ mod tests {
 
     #[test]
     fn parse_empty_spanset() {
-        let spanset = parse("{}").unwrap();
+        let spanset = selector("{}");
         assert_eq!(spanset.filter, None);
     }
 
     #[test]
     fn parse_empty_spanset_with_whitespace() {
-        let spanset = parse("{   }").unwrap();
+        let spanset = selector("{   }");
         assert_eq!(spanset.filter, None);
     }
 
@@ -738,7 +791,7 @@ mod tests {
 
     #[test]
     fn parse_resource_service_name() {
-        let spanset = parse(r#"{ resource.service.name = "api" }"#).unwrap();
+        let spanset = selector(r#"{ resource.service.name = "api" }"#);
         let c = comparison(&spanset);
         assert_eq!(
             c.field,
@@ -753,7 +806,7 @@ mod tests {
 
     #[test]
     fn parse_span_attribute_numeric() {
-        let spanset = parse(r#"{ span.http.status_code = 500 }"#).unwrap();
+        let spanset = selector(r#"{ span.http.status_code = 500 }"#);
         let c = comparison(&spanset);
         assert_eq!(
             c.field,
@@ -767,19 +820,19 @@ mod tests {
 
     #[test]
     fn parse_not_equal() {
-        let spanset = parse(r#"{ resource.region != "us-east-1" }"#).unwrap();
+        let spanset = selector(r#"{ resource.region != "us-east-1" }"#);
         assert_eq!(comparison(&spanset).op, ComparisonOp::Ne);
     }
 
     #[test]
     fn parse_regex_match() {
-        let spanset = parse(r#"{ span.name =~ "GET /.*" }"#).unwrap();
+        let spanset = selector(r#"{ span.name =~ "GET /.*" }"#);
         assert_eq!(comparison(&spanset).op, ComparisonOp::Re);
     }
 
     #[test]
     fn parse_regex_non_match() {
-        let spanset = parse(r#"{ span.http.target !~ "/health.*" }"#).unwrap();
+        let spanset = selector(r#"{ span.http.target !~ "/health.*" }"#);
         assert_eq!(comparison(&spanset).op, ComparisonOp::Nre);
     }
 
@@ -789,7 +842,7 @@ mod tests {
 
     #[test]
     fn parse_span_name_intrinsic() {
-        let spanset = parse(r#"{ span:name = "HTTP GET" }"#).unwrap();
+        let spanset = selector(r#"{ span:name = "HTTP GET" }"#);
         assert_eq!(
             comparison(&spanset).field,
             Field::Intrinsic(Intrinsic::SpanName)
@@ -798,7 +851,7 @@ mod tests {
 
     #[test]
     fn parse_trace_id_intrinsic() {
-        let spanset = parse(r#"{ trace:id = "0af7651916cd43dd8448eb211c80319c" }"#).unwrap();
+        let spanset = selector(r#"{ trace:id = "0af7651916cd43dd8448eb211c80319c" }"#);
         assert_eq!(
             comparison(&spanset).field,
             Field::Intrinsic(Intrinsic::TraceId)
@@ -807,7 +860,7 @@ mod tests {
 
     #[test]
     fn parse_span_duration_intrinsic() {
-        let spanset = parse("{ span:duration > 100ms }").unwrap();
+        let spanset = selector("{ span:duration > 100ms }");
         let c = comparison(&spanset);
         assert_eq!(c.field, Field::Intrinsic(Intrinsic::SpanDuration));
         assert_eq!(c.op, ComparisonOp::Gt);
@@ -816,7 +869,7 @@ mod tests {
 
     #[test]
     fn parse_trace_duration_intrinsic() {
-        let spanset = parse("{ trace:duration >= 1s }").unwrap();
+        let spanset = selector("{ trace:duration >= 1s }");
         let c = comparison(&spanset);
         assert_eq!(c.field, Field::Intrinsic(Intrinsic::TraceDuration));
         assert_eq!(c.value, Value::Duration(Duration::from_secs(1)));
@@ -824,7 +877,7 @@ mod tests {
 
     #[test]
     fn parse_span_status_intrinsic() {
-        let spanset = parse("{ span:status = error }").unwrap();
+        let spanset = selector("{ span:status = error }");
         let c = comparison(&spanset);
         assert_eq!(c.field, Field::Intrinsic(Intrinsic::SpanStatus));
         assert_eq!(c.value, Value::Status(StatusValue::Error));
@@ -832,7 +885,7 @@ mod tests {
 
     #[test]
     fn parse_span_kind_intrinsic() {
-        let spanset = parse("{ span:kind = server }").unwrap();
+        let spanset = selector("{ span:kind = server }");
         let c = comparison(&spanset);
         assert_eq!(c.field, Field::Intrinsic(Intrinsic::SpanKind));
         assert_eq!(c.value, Value::Kind(KindValue::Server));
@@ -844,7 +897,7 @@ mod tests {
 
     #[test]
     fn bare_name_aliases_span_name() {
-        let spanset = parse(r#"{ name = "POST /api/orders" }"#).unwrap();
+        let spanset = selector(r#"{ name = "POST /api/orders" }"#);
         let c = comparison(&spanset);
         assert_eq!(c.field, Field::Intrinsic(Intrinsic::SpanName));
         assert_eq!(c.value, Value::String("POST /api/orders".to_string()));
@@ -852,7 +905,7 @@ mod tests {
 
     #[test]
     fn bare_duration_aliases_span_duration() {
-        let spanset = parse("{ duration > 500ms }").unwrap();
+        let spanset = selector("{ duration > 500ms }");
         let c = comparison(&spanset);
         assert_eq!(c.field, Field::Intrinsic(Intrinsic::SpanDuration));
         assert_eq!(c.value, Value::Duration(Duration::from_millis(500)));
@@ -860,7 +913,7 @@ mod tests {
 
     #[test]
     fn bare_status_enum_unquoted() {
-        let spanset = parse("{ status = error }").unwrap();
+        let spanset = selector("{ status = error }");
         let c = comparison(&spanset);
         assert_eq!(c.field, Field::Intrinsic(Intrinsic::SpanStatus));
         assert_eq!(c.value, Value::Status(StatusValue::Error));
@@ -868,13 +921,13 @@ mod tests {
 
     #[test]
     fn bare_status_enum_quoted() {
-        let spanset = parse(r#"{ status = "ok" }"#).unwrap();
+        let spanset = selector(r#"{ status = "ok" }"#);
         assert_eq!(comparison(&spanset).value, Value::Status(StatusValue::Ok));
     }
 
     #[test]
     fn bare_kind_enum_unquoted() {
-        let spanset = parse("{ kind = client }").unwrap();
+        let spanset = selector("{ kind = client }");
         let c = comparison(&spanset);
         assert_eq!(c.field, Field::Intrinsic(Intrinsic::SpanKind));
         assert_eq!(c.value, Value::Kind(KindValue::Client));
@@ -883,7 +936,7 @@ mod tests {
     #[test]
     fn grafana_search_builder_and_combination() {
         // Representative of what Grafana's Search builder emits.
-        let spanset = parse(r#"{ resource.service.name = "frontend" && status = error }"#).unwrap();
+        let spanset = selector(r#"{ resource.service.name = "frontend" && status = error }"#);
         let Some(FieldExpr::Binary {
             op: BoolOp::And,
             lhs,
@@ -955,7 +1008,7 @@ mod tests {
             r#"{ span.name !~ "(?<=foo)bar" }"#, // lookbehind — deferred
             r"{ span.name =~ `(foo)\1` }", // backreference — deferred
         ] {
-            let spanset = parse(query).unwrap_or_else(|e| panic!("{query}: {e:?}"));
+            let spanset = selector(query);
             assert!(matches!(
                 comparison(&spanset).op,
                 ComparisonOp::Re | ComparisonOp::Nre
@@ -969,20 +1022,20 @@ mod tests {
 
     #[test]
     fn parse_boolean_literal() {
-        let spanset = parse("{ span.ok = true }").unwrap();
+        let spanset = selector("{ span.ok = true }");
         assert_eq!(comparison(&spanset).value, Value::Bool(true));
     }
 
     #[test]
     fn parse_integer_literal() {
-        let spanset = parse("{ span.retries = 3 }").unwrap();
+        let spanset = selector("{ span.retries = 3 }");
         assert_eq!(comparison(&spanset).value, Value::Integer(3));
     }
 
     #[test]
     fn parse_large_integer_literal_is_exact() {
         // 2^53 + 1 is not representable in f64; it must survive as an exact i64.
-        let spanset = parse("{ span.id = 9007199254740993 }").unwrap();
+        let spanset = selector("{ span.id = 9007199254740993 }");
         assert_eq!(
             comparison(&spanset).value,
             Value::Integer(9_007_199_254_740_993)
@@ -991,19 +1044,19 @@ mod tests {
 
     #[test]
     fn parse_decimal_literal_stays_float() {
-        let spanset = parse("{ span.ratio = 0.5 }").unwrap();
+        let spanset = selector("{ span.ratio = 0.5 }");
         assert_eq!(comparison(&spanset).value, Value::Number(0.5));
     }
 
     #[test]
     fn parse_float_literal() {
-        let spanset = parse("{ span.ratio = 0.5 }").unwrap();
+        let spanset = selector("{ span.ratio = 0.5 }");
         assert_eq!(comparison(&spanset).value, Value::Number(0.5));
     }
 
     #[test]
     fn parse_string_with_escape() {
-        let spanset = parse(r#"{ span.msg = "say \"hi\"" }"#).unwrap();
+        let spanset = selector(r#"{ span.msg = "say \"hi\"" }"#);
         assert_eq!(
             comparison(&spanset).value,
             Value::String("say \"hi\"".to_string())
@@ -1021,7 +1074,7 @@ mod tests {
             ("1h", Duration::from_secs(3600)),
         ] {
             let query = format!("{{ span:duration > {text} }}");
-            let spanset = parse(&query).unwrap();
+            let spanset = selector(&query);
             assert_eq!(
                 comparison(&spanset).value,
                 Value::Duration(expected),
@@ -1045,7 +1098,7 @@ mod tests {
     #[test]
     fn parse_and_combination() {
         let spanset =
-            parse(r#"{ span.http.status_code >= 400 && span.http.status_code < 600 }"#).unwrap();
+            selector(r#"{ span.http.status_code >= 400 && span.http.status_code < 600 }"#);
         match spanset.filter {
             Some(FieldExpr::Binary {
                 op: BoolOp::And, ..
@@ -1057,7 +1110,7 @@ mod tests {
     #[test]
     fn parse_or_combination() {
         let spanset =
-            parse(r#"{ resource.service.name = "api" || resource.service.name = "web" }"#).unwrap();
+            selector(r#"{ resource.service.name = "api" || resource.service.name = "web" }"#);
         match spanset.filter {
             Some(FieldExpr::Binary { op: BoolOp::Or, .. }) => {}
             other => panic!("expected Or binary, got {other:?}"),
@@ -1067,7 +1120,7 @@ mod tests {
     #[test]
     fn and_binds_tighter_than_or() {
         // a || b && c  ==>  a || (b && c)
-        let spanset = parse(r#"{ span.a = "1" || span.b = "2" && span.c = "3" }"#).unwrap();
+        let spanset = selector(r#"{ span.a = "1" || span.b = "2" && span.c = "3" }"#);
         let Some(FieldExpr::Binary {
             op: BoolOp::Or,
             rhs,
@@ -1091,7 +1144,7 @@ mod tests {
     #[test]
     fn parentheses_override_precedence() {
         // (a || b) && c  ==>  And(Or(a, b), c)
-        let spanset = parse(r#"{ (span.a = "1" || span.b = "2") && span.c = "3" }"#).unwrap();
+        let spanset = selector(r#"{ (span.a = "1" || span.b = "2") && span.c = "3" }"#);
         let Some(FieldExpr::Binary {
             op: BoolOp::And,
             lhs,
@@ -1116,8 +1169,9 @@ mod tests {
         assert!(matches!(err, ParseError::Unsupported(_)), "got {err:?}");
     }
 
-    /// Every structural operator — not just the two-character ones — is valid
-    /// TraceQL outside the subset, so all must classify as `Unsupported`. The
+    /// Every structural operator other than `&>>` — not just the two-character
+    /// ones — is valid TraceQL outside the subset, so all must classify as
+    /// `Unsupported`. The
     /// single-character child/parent/sibling forms previously fell through to
     /// `Syntax` ("unexpected trailing input"), telling a user their structural
     /// query was malformed rather than unsupported (found by the
@@ -1125,8 +1179,7 @@ mod tests {
     #[test]
     fn every_structural_operator_is_unsupported() {
         for op in [
-            ">>", "<<", ">", "<", "~", "!>>", "!<<", "!>", "!<", "!~", "&>>", "&<<", "&>", "&<",
-            "&~",
+            ">>", "<<", ">", "<", "~", "!>>", "!<<", "!>", "!<", "!~", "&<<", "&>", "&<", "&~",
         ] {
             let query = format!(r#"{{ span.a = "1" }} {op} {{ span.b = "2" }}"#);
             let err = parse(&query).unwrap_err();
@@ -1148,8 +1201,8 @@ mod tests {
     }
 
     #[test]
-    fn metrics_pipe_is_unsupported() {
-        let err = parse(r#"{ span.a = "1" } | rate()"#).unwrap_err();
+    fn unsupported_metrics_function_is_unsupported() {
+        let err = parse(r#"{ span.a = "1" } | count_over_time()"#).unwrap_err();
         assert!(matches!(err, ParseError::Unsupported(_)), "got {err:?}");
     }
 

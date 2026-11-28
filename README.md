@@ -15,20 +15,32 @@ crates.io:
 
 ```toml
 [dependencies]
-packdb-traceql-parser = { git = "https://github.com/packdb-oss/traceql-parser", tag = "v0.1.2" }
+packdb-traceql-parser = { git = "https://github.com/packdb-oss/traceql-parser", tag = "v0.2.0" }
 ```
 
 ```rust
+use packdb_traceql_parser::ast::syntax::{Query, SearchQuery, SpansetExpr};
 use packdb_traceql_parser::{ParseError, parse};
 
 match parse(r#"{ resource.service.name = "api" && span:duration > 100ms }"#) {
-    Ok(spanset) => println!("{:?}", spanset.filter),
+    // A plain selector: a search over one spanset, with no projection.
+    Ok(Query::Search(SearchQuery {
+        expr: SpansetExpr::Spanset(spanset),
+        select: None,
+    })) => println!("{:?}", spanset.filter),
+    Ok(Query::Search(search)) => println!("search: {search:?}"),
+    Ok(Query::Metrics(metrics)) => println!("metrics: {metrics:?}"),
     Err(ParseError::Unsupported(what)) => eprintln!("not supported: {what}"),
     Err(e) => eprintln!("{e}"),
 }
 ```
 
-`parse` returns:
+`parse` returns a `Query`: either a search query — spanset expressions grouped
+with parentheses and combined with `||` or `&>>`, with an optional trailing
+`| select(...)` — or a metrics query, `rate()`/`rate() by(...)` or
+`compare({ … }, N)`. A plain selector is a search query over one spanset.
+Releases before 0.2.0 returned a `Spanset`; see the 0.2.0 entry in
+[CHANGELOG.md](CHANGELOG.md) for the migration. Errors are:
 
 - `ParseError::Unsupported` for valid TraceQL outside the supported subset —
   structural operators, metrics pipes, hints, `event.`/`link.` scopes — so a
@@ -44,9 +56,11 @@ match parse(r#"{ resource.service.name = "api" && span:duration > 100ms }"#) {
 and describes the test corpus. In summary: the `{ … }` spanset selector;
 `resource.`/`span.` scoped attributes; the `span:name`, `trace:id`,
 `span:duration`, `trace:duration`, `span:status` and `span:kind` intrinsics plus
-the bare aliases Grafana's Search builder emits; the eight comparison operators;
-`&&`, `||` and parentheses; and string, number, duration, boolean and
-`status`/`kind` enum literals.
+the bare aliases Grafana's Search builder emits; the `nestedSetParent`,
+`nestedSetLeft` and `nestedSetRight` intrinsics; the eight comparison operators;
+`&&`, `||`, parentheses and the `true`/`false` constants; string, number,
+duration, boolean, `nil` and `status`/`kind` enum literals; and the spanset
+expressions, projection and metrics functions above.
 
 Regex patterns for `=~`/`!~` are stored verbatim and not compiled, so RE2
 validation is the caller's responsibility.

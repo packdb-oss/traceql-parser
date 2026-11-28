@@ -23,6 +23,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use packdb_traceql_parser::ast::syntax::{Query, SearchQuery, SpansetExpr};
 use packdb_traceql_parser::{ParseError, parse};
 
 #[derive(Debug, serde::Deserialize)]
@@ -41,7 +42,7 @@ struct Case {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Expect {
-    /// In the supported subset: parses to a `Spanset`.
+    /// In the supported subset: parses to a `Query`.
     Accept,
     /// Valid TraceQL outside the subset, rejected with a typed error.
     Unsupported,
@@ -173,4 +174,41 @@ fn corpus_cases_hold() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// A query that is one `{ ... }` block and nothing else.
+fn is_plain_selector(query: &str) -> bool {
+    let q = query.trim();
+    q.starts_with('{') && q.ends_with('}') && !q.contains("||") && !q.contains("&>>") || q == "{}"
+}
+
+/// Every accepted plain selector parses to a search query over that one
+/// spanset, with no projection; every accepted query tagged `metrics` parses
+/// to a metrics query.
+#[test]
+fn accepted_cases_have_the_expected_query_shape() {
+    let mut failures = Vec::new();
+    for case in load_cases() {
+        if case.expect != Expect::Accept {
+            continue;
+        }
+        let parsed = parse(&case.query).unwrap();
+        let shape_ok = if case.tags.iter().any(|t| t == "metrics") {
+            matches!(parsed, Query::Metrics(_))
+        } else if is_plain_selector(&case.query) {
+            matches!(
+                parsed,
+                Query::Search(SearchQuery {
+                    expr: SpansetExpr::Spanset(_),
+                    select: None,
+                })
+            )
+        } else {
+            matches!(parsed, Query::Search(_))
+        };
+        if !shape_ok {
+            failures.push(format!("{}: {parsed:?}", case.id));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

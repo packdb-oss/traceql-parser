@@ -7,8 +7,103 @@
 //! These types represent the direct output of the parser before any semantic
 //! analysis, lowering, or query planning. They map to documented TraceQL
 //! grammar productions and carry no evaluation semantics.
+//!
+//! [`Query`] is the root. A search query is a [`SpansetExpr`] over one or more
+//! `{ ... }` blocks ([`Spanset`]) with an optional [`Select`] projection; a
+//! plain selector such as `{ status = error }` is a search query whose
+//! expression is a single block and which has no projection. A metrics query
+//! is a [`SpansetExpr`] input followed by a [`MetricsFunction`].
 
 use std::time::Duration;
+
+/// A parsed TraceQL query.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Query {
+    /// A search query, including a plain spanset selector.
+    Search(SearchQuery),
+    /// A metrics query: `<spanset expression> | <function> [by(...)]`.
+    Metrics(MetricsQuery),
+}
+
+/// A search query: a spanset expression and an optional trailing projection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchQuery {
+    /// The spanset expression that selects spans.
+    pub expr: SpansetExpr,
+    /// The `| select(...)` stage, when present. It applies to the result of
+    /// the whole of `expr`.
+    pub select: Option<Select>,
+}
+
+/// The `| select(<field>, ...)` search projection: extra span fields to
+/// return with every matched span.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Select {
+    /// The projected fields, in query order. Never empty.
+    pub fields: Vec<Field>,
+}
+
+/// An expression whose operands are whole spansets.
+///
+/// Parentheses group but leave no node behind: the tree shape records the
+/// grouping.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SpansetExpr {
+    /// A single `{ ... }` block.
+    Spanset(Spanset),
+    /// Two spanset expressions combined by a spanset operator.
+    Binary {
+        /// The combining operator.
+        op: SpansetOp,
+        /// The left operand.
+        lhs: Box<SpansetExpr>,
+        /// The right operand.
+        rhs: Box<SpansetExpr>,
+    },
+}
+
+/// Operators that combine two spanset expressions.
+///
+/// Precedence, loosest first: `||`, then the structural operators. Both are
+/// left-associative.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpansetOp {
+    /// `||` (spanset union): the spans of either operand, within one trace.
+    Union,
+    /// `&>>` (union descendant): within one trace, the spans of the left
+    /// operand that have a descendant matching the right operand, together
+    /// with those descendants.
+    UnionDescendant,
+}
+
+/// A metrics query: an input spanset expression, one metrics function and its
+/// grouping fields.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MetricsQuery {
+    /// The spans the function is computed over.
+    pub input: SpansetExpr,
+    /// The metrics function and its typed arguments.
+    pub function: MetricsFunction,
+    /// The `by(<field>, ...)` grouping fields, in query order. Empty without
+    /// `by(...)`; always empty for `compare`, which does not accept one.
+    pub by: Vec<Field>,
+}
+
+/// The supported metrics functions.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MetricsFunction {
+    /// `rate()`: matching spans per second.
+    Rate,
+    /// `compare({ <selection> }, <limit>)`: attribute-value frequencies of the
+    /// spans matching `selection` against the rest of the input's spans.
+    Compare {
+        /// The spans being compared against the baseline.
+        selection: Spanset,
+        /// The number of values to keep per attribute, when given. Always
+        /// positive. The default when it is absent is the caller's choice.
+        limit: Option<u32>,
+    },
+}
 
 /// A parsed TraceQL spanset filter: the contents of a single `{ ... }` block.
 ///
@@ -20,11 +115,16 @@ pub struct Spanset {
     pub filter: Option<FieldExpr>,
 }
 
-/// A field expression: a single comparison or a boolean combination.
+/// A field expression: a single comparison, a boolean constant, or a boolean
+/// combination.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FieldExpr {
     /// A leaf comparison: `span.http.status_code >= 400`.
     Comparison(Comparison),
+    /// A standalone boolean constant: `{ true }` matches every span and
+    /// `{ false }` matches none. Grafana's Traces Drilldown emits
+    /// `{ nestedSetParent < 0 && true }` as its root-span selector.
+    Bool(bool),
     /// A boolean combination: `<lhs> && <rhs>` or `<lhs> || <rhs>`.
     Binary {
         /// The combining operator.
@@ -99,6 +199,14 @@ pub enum Intrinsic {
     SpanStatus,
     /// `kind` / `span:kind`
     SpanKind,
+    /// `nestedSetParent`: the nested-set number of the span's parent. A root
+    /// span has a negative value, so `nestedSetParent < 0` selects roots.
+    NestedSetParent,
+    /// `nestedSetLeft`: the span's left nested-set number. A span's
+    /// descendants have left numbers strictly between its left and right.
+    NestedSetLeft,
+    /// `nestedSetRight`: the span's right nested-set number.
+    NestedSetRight,
 }
 
 /// Comparison operators.
@@ -155,6 +263,9 @@ pub enum Value {
     Status(StatusValue),
     /// A span-kind enum literal: `kind = server`.
     Kind(KindValue),
+    /// The `nil` literal. `<field> != nil` tests that the field is present and
+    /// `<field> = nil` that it is absent; no other operator accepts it.
+    Nil,
 }
 
 /// Span-status enum values (`status = ok | error | unset`).

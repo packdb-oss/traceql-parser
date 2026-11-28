@@ -9,11 +9,25 @@ separate decisions; crates.io is public.
 
 ## Version selection
 
-Until this crate has external users, every release increments the **patch**
-version: 0.1.1, 0.1.2, and so on. Minor and major bumps are reserved for the
-point at which someone outside the project depends on it and a version number
-starts carrying a compatibility promise. Stating the rule here keeps the
-decision out of each individual release.
+Versions follow Cargo's SemVer rules for `0.x` releases: the **minor** number
+is the compatibility boundary.
+
+- A breaking change to the public API — a changed signature or return type, a
+  removed item, or a new variant on a public enum that callers match
+  exhaustively — increments the minor version and resets the patch: 0.1.2 to
+  0.2.0. Its changelog entry states the old and new API and shows how an
+  existing caller migrates.
+- Anything else — fixes, new constructs that need no change from callers,
+  documentation — increments the patch version: 0.2.0 to 0.2.1.
+- A change in which queries are accepted, or in an error's category, is listed
+  in the changelog whichever number it bumps, because the category is part of
+  the contract.
+
+Major version 1 is reserved for the point at which the API is meant to stay
+stable. Stating the rule here keeps the decision out of each individual
+release. Before tagging a minor release, build each known downstream consumer
+against the candidate revision and update its exhaustive matches, so the
+breaking change is exercised before the tag exists.
 
 ## Prepare and rehearse
 
