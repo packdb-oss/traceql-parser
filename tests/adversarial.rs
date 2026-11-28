@@ -12,6 +12,11 @@ use std::path::Path;
 
 use packdb_traceql_parser::parse;
 
+/// Parse `query`, discarding the result: only a panic or overflow fails.
+fn parse_all(query: &str) {
+    let _ = parse(query);
+}
+
 fn corpus_queries() -> Vec<String> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/parser_cases.jsonl");
     std::fs::read_to_string(path)
@@ -32,7 +37,7 @@ fn corpus_queries() -> Vec<String> {
 fn truncated_queries_do_not_panic() {
     for q in corpus_queries() {
         for (i, _) in q.char_indices() {
-            let _ = parse(&q[..i]);
+            parse_all(&q[..i]);
         }
     }
 }
@@ -68,7 +73,7 @@ fn mutated_queries_do_not_panic() {
                 _ => bytes.insert(pos, byte),
             }
             if let Ok(s) = String::from_utf8(bytes) {
-                let _ = parse(&s);
+                parse_all(&s);
             }
         }
     }
@@ -93,7 +98,7 @@ fn non_ascii_and_control_input_does_not_panic() {
         "{ span.a =~ \"(\" }",
         "{ trace:id = \"\u{0}\" }",
     ] {
-        let _ = parse(q);
+        parse_all(q);
     }
 }
 
@@ -122,6 +127,15 @@ fn deep_nesting_does_not_overflow_the_stack() {
                 // Unterminated nesting: the scanner must not run away either.
                 let open = format!("{{ {}{leaf}", "(".repeat(depth));
                 let _ = parse(&open);
+                // Spanset-level grouping and chains share the same budget.
+                let grouped = format!("{}{{}}{}", "(".repeat(depth), ")".repeat(depth));
+                parse_all(&grouped);
+                let unions = format!("{{}}{}", " || {}".repeat(depth));
+                parse_all(&unions);
+                let descendants = format!("{{}}{}", " &>> {}".repeat(depth));
+                parse_all(&descendants);
+                parse_all(&format!("{descendants} | rate()"));
+                parse_all(&format!("{}{{}}", "(".repeat(depth)));
             }
         })
         .unwrap();

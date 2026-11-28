@@ -69,7 +69,7 @@
 {"id": "regex_alternation_service", "query": "{ resource.service.name =~ \"web|api\" }", "expect": "accept", "source": "tempo_docs", "tags": ["regex", "re2"]}
 {"id": "unsupported_structural_descendant", "query": "{ span.a = \"1\" } >> { span.b = \"2\" }", "expect": "unsupported", "source": "tempo_docs", "tags": ["structural"]}
 {"id": "unsupported_structural_child", "query": "{ span.a = \"1\" } > { span.b = \"2\" }", "expect": "unsupported", "source": "tempo_docs", "tags": ["structural"]}
-{"id": "unsupported_metrics_pipe_rate", "query": "{ span.a = \"1\" } | rate()", "expect": "unsupported", "source": "tempo_docs", "tags": ["metrics", "pipe"]}
+{"id": "metrics_pipe_rate", "query": "{ span.a = \"1\" } | rate()", "expect": "accept", "source": "tempo_docs", "tags": ["metrics", "pipe"]}
 {"id": "unsupported_metrics_pipe_count_over_time", "query": "{ span.a = \"1\" } | count_over_time()", "expect": "unsupported", "source": "tempo_docs", "tags": ["metrics", "pipe"]}
 {"id": "unsupported_hint_most_recent", "query": "{ span.a = \"1\" } with (most_recent=true)", "expect": "unsupported", "source": "tempo_docs", "tags": ["hint"]}
 {"id": "unsupported_event_scope", "query": "{ event.name = \"exception\" }", "expect": "unsupported", "source": "tempo_docs", "tags": ["scope", "event"]}
@@ -93,3 +93,17 @@
 {"id": "validation_unknown_status_keyword", "query": "{ status = bogus }", "expect": "validation", "source": "packdb_regression", "tags": ["validation", "enum", "status"]}
 {"id": "validation_unknown_kind_keyword", "query": "{ kind = wormhole }", "expect": "validation", "source": "packdb_regression", "tags": ["validation", "enum", "kind"]}
 {"id": "validation_ordering_on_status_enum", "query": "{ status > error }", "expect": "validation", "source": "packdb_regression", "tags": ["validation", "ordering", "enum"]}
+{"id": "nested_set_parent_root", "query": "{ nestedSetParent < 0 }", "expect": "accept", "source": "grafana_search", "tags": ["intrinsic", "nested_set"]}
+{"id": "nested_set_left_right", "query": "{ nestedSetLeft > 10 && nestedSetRight < 20 }", "expect": "accept", "source": "packdb_regression", "tags": ["intrinsic", "nested_set"]}
+{"id": "static_true", "query": "{ true }", "expect": "accept", "source": "packdb_regression", "tags": ["static", "bool"]}
+{"id": "drilldown_root_filter", "query": "{nestedSetParent<0 && true}", "expect": "accept", "source": "grafana_search", "tags": ["drilldown", "nested_set", "static"]}
+{"id": "nil_attribute_present", "query": "{ resource.service.name != nil }", "expect": "accept", "source": "grafana_search", "tags": ["nil", "resource"]}
+{"id": "nil_attribute_absent", "query": "{ span.http.route = nil }", "expect": "accept", "source": "packdb_regression", "tags": ["nil", "attribute"]}
+{"id": "validation_nil_ordering", "query": "{ span.a > nil }", "expect": "validation", "source": "packdb_regression", "tags": ["nil"]}
+{"id": "drilldown_breakdown_rate_by_service", "query": "{nestedSetParent<0 && true && resource.service.name != nil} | rate() by(resource.service.name)", "expect": "accept", "source": "grafana_search", "tags": ["drilldown", "metrics"]}
+{"id": "drilldown_comparison_compare_errors", "query": "{nestedSetParent<0 && true} | compare({status = error}, 10)", "expect": "accept", "source": "grafana_search", "tags": ["drilldown", "metrics"]}
+{"id": "drilldown_service_structure_select", "query": "({nestedSetParent<0 && true } &>> { kind = server }) || ({nestedSetParent<0 && true }) | select(status, resource.service.name, name, nestedSetParent, nestedSetLeft, nestedSetRight)", "expect": "accept", "source": "grafana_search", "tags": ["drilldown", "structural", "select"]}
+{"id": "select_projection", "query": "{ status = error } | select(name)", "expect": "accept", "source": "packdb_regression", "tags": ["select"]}
+{"id": "spanset_union", "query": "{ span.a = \"1\" } || { span.b = \"2\" }", "expect": "accept", "source": "tempo_docs", "tags": ["spanset_combine"]}
+{"id": "unsupported_grouped_structural", "query": "({ span.a = 1 } >> { span.b = 2 })", "expect": "unsupported", "source": "packdb_regression", "tags": ["structural", "grouped"], "error_contains": "'>>'"}
+{"id": "syntax_grouped_without_braces", "query": "( span.a = 1 )", "expect": "syntax", "source": "packdb_regression", "tags": ["grouped"]}
