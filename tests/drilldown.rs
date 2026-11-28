@@ -479,17 +479,23 @@ fn rate_forms() {
 }
 
 #[test]
-fn compare_limit_is_optional_and_positive() {
+fn compare_limit_is_optional_and_bounded() {
     let MetricsFunction::Compare { limit, .. } =
         metrics("{} | compare({ status = error })").function
     else {
         panic!("expected compare");
     };
     assert_eq!(limit, None);
+    for expected in [1, 1000] {
+        let query = format!("{{}} | compare({{ status = error }}, {expected})");
+        assert!(matches!(metrics(&query).function,
+            MetricsFunction::Compare { limit: Some(n), .. } if n == expected));
+    }
 
     for query in [
         "{} | compare({ status = error }, 0)",
         "{} | compare({ status = error }, -1)",
+        "{} | compare({ status = error }, 1001)",
         "{} | compare({ status = error }, 99999999999)",
     ] {
         assert!(

@@ -45,7 +45,7 @@ parses to exactly that shape.
 | Literals | double-quoted and backtick strings, integers, decimals, durations (`100ms`, `2.5s`), booleans, `nil` (with `=`/`!=` only), and the `status`/`kind` enum keywords quoted or bare (`status = error`, `status = "ok"`) |
 | Spanset expressions | parentheses, `\|\|` across blocks, and the `&>>` union-descendant operator; `&>>` binds tighter than `\|\|`, both left-associative |
 | Search projection | one trailing `\| select(<field>, …)` over the whole expression, fields kept in order |
-| Metrics functions | `rate()`, `rate() by(<field>, …)`, `compare({ … })` and `compare({ … }, <positive integer>)` |
+| Metrics functions | `rate()`, `rate() by(<field>, …)`, `compare({ … })` and `compare({ … }, <integer from 1 to 1000>)` |
 
 Integer literals are kept exact rather than being routed through a float, so a
 64-bit id compared with `=` does not lose precision.

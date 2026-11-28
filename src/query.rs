@@ -53,7 +53,7 @@ const UNSUPPORTED_METRICS_FUNCTIONS: &[&str] = &[
 /// Returns [`ParseError::Syntax`] for malformed input,
 /// [`ParseError::Unsupported`] for valid TraceQL outside the supported subset,
 /// and [`ParseError::Validation`] for a comparison whose value type does not
-/// match its operator or a non-positive `compare()` limit.
+/// match its operator or a `compare()` limit outside 1..=1000.
 pub fn parse(input: &str) -> Result<Query, ParseError> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -161,10 +161,10 @@ fn parse_compare(input: &str) -> Result<(MetricsFunction, &str), ParseError> {
         })?;
         let value = u32::try_from(value)
             .ok()
-            .filter(|&l| l > 0)
+            .filter(|limit| (1..=1000).contains(limit))
             .ok_or_else(|| {
                 ParseError::Validation(format!(
-                    "compare() limit must be a positive integer, got {value}"
+                    "compare() limit must be an integer between 1 and 1000, got {value}"
                 ))
             })?;
         limit = Some(value);
